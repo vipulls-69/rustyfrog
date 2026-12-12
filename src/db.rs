@@ -1,3 +1,4 @@
+use crate::agent;
 use crate::git::{self, DiffReport};
 use crate::sandbox::{self, HeldActionRecord, MockReplyRule};
 use anyhow::{bail, Context, Result};
@@ -14,7 +15,7 @@ const MARKER_START: &str = "<!-- FROG:START -->";
 const MARKER_END: &str = "<!-- FROG:END -->";
 const MAX_ACTIVE_TIPS: usize = 5;
 const MAX_TIP_CHARS: usize = 120;
-pub const MCP_SCHEMA_TOKENS_EST: usize = 215;
+pub const MCP_SCHEMA_TOKENS_EST: usize = 720;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct StepItem {
@@ -34,6 +35,7 @@ pub struct ToolCallInput {
     pub agent_name: Option<String>,
     pub agent_version: Option<String>,
     pub model: Option<String>,
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -52,6 +54,7 @@ pub struct ToolCallRecord {
     pub status: String,
     pub duration_ms: Option<i64>,
     pub created_at: String,
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -60,6 +63,11 @@ pub struct AgentMeta {
     pub agent_version: Option<String>,
     pub model: Option<String>,
     pub prompt: Option<String>,
+    pub session_id: Option<String>,
+    /// "pass" or "fail"
+    pub outcome: Option<String>,
+    pub check_cmd: Option<String>,
+    pub check_output: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -96,6 +104,10 @@ pub struct CommitNode {
     pub tool_calls: Vec<ToolCallRecord>,
     pub created_at: String,
     pub steps: Vec<StepItem>,
+    pub session_id: Option<String>,
+    pub outcome: Option<String>,
+    pub check_cmd: Option<String>,
+    pub check_output: Option<String>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -175,6 +187,11 @@ pub struct BoardPayload {
     pub copilot_note_preview: String,
     pub fresh_chat_starter: String,
     pub context_budget: ContextBudget,
+    pub sessions: Vec<agent::SessionInfo>,
+    pub tries: Vec<agent::TrySummary>,
+    pub approvals: Vec<agent::Approval>,
+    pub budget: agent::BudgetStatus,
+    pub goal: Option<String>,
 }
 
 fn has_table(db: &Connection, table: &str) -> bool {
@@ -265,6 +282,7 @@ pub fn open_db(frog_path: &Path) -> Result<Connection> {
     )?;
 
     sandbox::init_hold_tables(&db)?;
+    agent::init_agent_tables(&db)?;
 
     // Seamless migration from earlier `moments` schema if upgrading an existing repo
     if has_table(&db, "moments") {
@@ -283,10 +301,18 @@ pub fn open_db(frog_path: &Path) -> Result<Connection> {
         ("agent_version", "TEXT"),
         ("model", "TEXT"),
         ("prompt", "TEXT"),
+        ("session_id", "TEXT"),
+        ("outcome", "TEXT"),
+        ("check_cmd", "TEXT"),
+        ("check_output", "TEXT"),
     ] {
         if !has_column(&db, "commits", col)? {
             db.execute(&format!("ALTER TABLE commits ADD COLUMN {} {}", col, def), [])?;
         }
+    }
+
+    if !has_column(&db, "tool_calls", "session_id")? {
+        db.execute("ALTER TABLE tool_calls ADD COLUMN session_id TEXT", [])?;
     }
 
     if !has_column(&db, "steps", "commit_id")? {
@@ -344,7 +370,7 @@ pub fn record_active_agent(
     Ok(())
 }
 
-fn read_session_key(db: &Connection, key: &str) -> Option<String> {
+pub(crate) fn read_session_key(db: &Connection, key: &str) -> Option<String> {
     db.query_row(
         "SELECT value FROM agent_session WHERE key = ?1",
         params![key],
@@ -357,15 +383,68 @@ fn read_session_key(db: &Connection, key: &str) -> Option<String> {
 }
 
 pub fn ensure_started(repo_root: &Path, frog_path: &Path) -> Result<()> {
-    git::ensure_local_repo_ready(repo_root)?;
-    if !frog_path.join("frog.db").exists() {
-        start_frog(repo_root, frog_path)?;
-    } else {
-        let db = open_db(frog_path)?;
-        let active_branch = git::current_branch_name(repo_root)?;
-        let _ = get_branch_state(&db, &active_branch)?;
+    if !frog_path.join("frog.db").exists() || !repo_root.join(".git").exists() {
+        bail!(
+            "Frog isn't set up in {}. Run `frog start` in this folder first.",
+            repo_root.display()
+        );
     }
+    let db = open_db(frog_path)?;
+    let active_branch = git::current_branch_name(repo_root)?;
+    let _ = get_branch_state(&db, &active_branch)?;
     Ok(())
+}
+
+/// Files changed since the branch's current checkpoint (or HEAD, or an empty tree).
+/// Returns the changed paths and a human label for what they're compared against.
+pub fn unsaved_files(
+    db: &Connection,
+    repo_root: &Path,
+    frog_path: &Path,
+    branch: &str,
+) -> Result<(Vec<String>, String)> {
+    let (_, cur_commit) = get_branch_state(db, branch)?;
+    let base_tree: Option<String> = if cur_commit.is_empty() {
+        git::head_tree(repo_root)
+    } else {
+        db.query_row(
+            "SELECT snap_tree FROM commits WHERE id = ?1",
+            params![cur_commit],
+            |r| r.get(0),
+        )
+        .optional()?
+    };
+    let since = if !cur_commit.is_empty() {
+        format!("commit [{}]", cur_commit)
+    } else if base_tree.is_some() {
+        "your last Git commit".to_string()
+    } else {
+        "an empty repo".to_string()
+    };
+    let base_tree = base_tree.unwrap_or_else(|| git::EMPTY_TREE_HASH.to_string());
+    let changed = git::unsaved_changes(repo_root, frog_path, branch, &base_tree)?;
+    Ok((changed, since))
+}
+
+/// Refuse to overwrite working files that changed since the branch's current commit
+fn guard_unsaved_changes(db: &Connection, repo_root: &Path, frog_path: &Path, branch: &str) -> Result<()> {
+    let (_, cur_commit) = get_branch_state(db, branch)?;
+    if cur_commit.is_empty() && git::head_tree(repo_root).is_none() {
+        return Ok(());
+    }
+    let (changed, since) = unsaved_files(db, repo_root, frog_path, branch)?;
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let mut list = changed.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+    if changed.len() > 5 {
+        list.push_str(&format!(" (+{} more)", changed.len() - 5));
+    }
+    bail!(
+        "You have unsaved changes since {}: {}. Save them with `frog commit -s \"...\"`, or pass --force to discard them.",
+        since,
+        list
+    );
 }
 
 pub fn get_branch_state(db: &Connection, branch: &str) -> Result<(String, String)> {
@@ -405,7 +484,7 @@ fn set_branch_state(db: &Connection, branch: &str, attempt: &str, commit_id: &st
     Ok(())
 }
 
-pub fn start_frog(repo_root: &Path, frog_path: &Path) -> Result<()> {
+pub fn start_frog(repo_root: &Path, frog_path: &Path, with_hooks: bool) -> Result<bool> {
     git::ensure_local_repo_ready(repo_root)?;
     fs::create_dir_all(frog_path)?;
 
@@ -413,9 +492,12 @@ pub fn start_frog(repo_root: &Path, frog_path: &Path) -> Result<()> {
     if let Some(parent) = exclude_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let existing = fs::read_to_string(&exclude_path).unwrap_or_default();
-    if !existing.lines().any(|l| l.trim() == FROG_DIR) {
-        let _ = fs::write(&exclude_path, format!("{}\n{}\n", existing.trim_end(), FROG_DIR));
+    let mut existing = fs::read_to_string(&exclude_path).unwrap_or_default();
+    for entry in [FROG_DIR, ".claude/settings.local.json"] {
+        if !existing.lines().any(|l| l.trim() == entry) {
+            existing = format!("{}\n{}\n", existing.trim_end(), entry);
+            let _ = fs::write(&exclude_path, &existing);
+        }
     }
 
     let db = open_db(frog_path)?;
@@ -449,8 +531,14 @@ pub fn start_frog(repo_root: &Path, frog_path: &Path) -> Result<()> {
         fs::write(&portable_mcp, serde_json::to_string_pretty(&cfg)?)?;
     }
 
+    let hooks_changed = if with_hooks {
+        agent::install_hooks(repo_root, &bin_cmd)?
+    } else {
+        false
+    };
+
     sync_copilot_helper(&db, repo_root, frog_path, &branch)?;
-    Ok(())
+    Ok(hooks_changed)
 }
 
 fn parse_step_tag(raw: &str) -> (&str, &str) {
@@ -464,7 +552,7 @@ fn parse_step_tag(raw: &str) -> (&str, &str) {
     ("did", raw.trim())
 }
 
-fn shorten_line(s: &str, max_chars: usize) -> String {
+pub(crate) fn shorten_line(s: &str, max_chars: usize) -> String {
     let single_line = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if single_line.chars().count() <= max_chars {
         single_line
@@ -567,11 +655,20 @@ pub fn queue_tool_call(
         .filter(|s| !s.is_empty())
         .unwrap_or("ok");
 
+    let session_id = input
+        .session_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(agent::env_session);
+    if let Some(ref sid) = session_id {
+        agent::touch_session(&db, sid, &branch, agent_name.as_deref())?;
+    }
+
     db.execute(
         "INSERT INTO tool_calls (
             commit_id, branch, attempt, call_order, agent_name, agent_version, model,
-            tool_name, args_json, output_text, status, duration_ms
-         ) VALUES (NULL, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            tool_name, args_json, output_text, status, duration_ms, session_id
+         ) VALUES (NULL, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             branch,
             attempt,
@@ -583,11 +680,14 @@ pub fn queue_tool_call(
             input.args.as_deref().filter(|s| !s.is_empty()),
             input.output.as_deref().filter(|s| !s.is_empty()),
             clean_status,
-            input.duration_ms
+            input.duration_ms,
+            session_id
         ],
     )?;
 
-    Ok(db.last_insert_rowid())
+    let id = db.last_insert_rowid();
+    agent::note_tool_call(&db)?;
+    Ok(id)
 }
 
 pub fn hold_external_action(
@@ -616,6 +716,12 @@ pub fn save_commit(
     lesson: Option<&str>,
     meta: &AgentMeta,
 ) -> Result<(String, String, String, usize, usize, usize)> {
+    let outcome = match meta.outcome.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some("pass") => Some("pass"),
+        Some("fail") => Some("fail"),
+        Some(other) => bail!("Outcome must be 'pass' or 'fail', got '{}'", other),
+    };
     let db = open_db(frog_path)?;
     let branch = git::current_branch_name(repo_root)?;
     let (attempt, cur_commit) = get_branch_state(&db, &branch)?;
@@ -671,11 +777,30 @@ pub fn save_commit(
         .map(|l| shorten_line(l, MAX_TIP_CHARS))
         .filter(|l| !l.is_empty());
 
+    // Session: explicit, then FROG_SESSION, then whoever logged the pending tool calls
+    let session_id: Option<String> = meta
+        .session_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(agent::env_session)
+        .or_else(|| {
+            db.query_row(
+                "SELECT session_id FROM tool_calls WHERE commit_id IS NULL AND branch = ?1 AND session_id IS NOT NULL
+                 ORDER BY id DESC LIMIT 1",
+                params![branch],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        });
+
     db.execute(
         "INSERT INTO commits (
             id, parent_id, branch, attempt, snap_tree, snap_id, summary,
-            agent_name, agent_version, model, prompt, lesson, cleared, additions, deletions
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, ?13, ?14)",
+            agent_name, agent_version, model, prompt, lesson, cleared, additions, deletions,
+            session_id, outcome, check_cmd, check_output
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, ?13, ?14, ?15, ?16, ?17, ?18)",
         params![
             commit_id,
             parent_id_opt,
@@ -690,9 +815,17 @@ pub fn save_commit(
             meta.prompt.as_deref().filter(|s| !s.trim().is_empty()),
             clean_lesson,
             changes.total_additions as i64,
-            changes.total_deletions as i64
+            changes.total_deletions as i64,
+            session_id,
+            outcome,
+            meta.check_cmd.as_deref().filter(|s| !s.trim().is_empty()),
+            meta.check_output.as_deref().filter(|s| !s.is_empty())
         ],
     )?;
+    agent::note_checkpoint(&db)?;
+    if let Some(ref sid) = session_id {
+        agent::touch_session(&db, sid, &branch, effective_agent.as_deref())?;
+    }
 
     let claimed_steps = db.execute(
         "UPDATE steps SET commit_id = ?1 WHERE commit_id IS NULL AND branch = ?2",
@@ -722,8 +855,8 @@ pub fn save_commit(
             db.execute(
                 "INSERT INTO tool_calls (
                     commit_id, branch, attempt, call_order, agent_name, agent_version, model,
-                    tool_name, args_json, output_text, status, duration_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    tool_name, args_json, output_text, status, duration_ms, session_id
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     commit_id,
                     branch,
@@ -736,7 +869,8 @@ pub fn save_commit(
                     t.args.as_deref().filter(|s| !s.is_empty()),
                     t.output.as_deref().filter(|s| !s.is_empty()),
                     st,
-                    t.duration_ms
+                    t.duration_ms,
+                    t.session_id.clone().or_else(|| session_id.clone())
                 ],
             )?;
         }
@@ -877,8 +1011,12 @@ fn summarize_dropped_try(
         |r| r.get(0),
     )?;
 
+    let recent_failure = recent_failure_note(db, branch, abandoned_attempt)?;
     if dropped_ids.is_empty() {
-        return Ok((queued_steps as usize, queued_tools as usize, queued_fx as usize, String::new()));
+        let note = recent_failure
+            .map(|s| shorten_line(&format!("Don't repeat: {}", s), MAX_TIP_CHARS))
+            .unwrap_or_default();
+        return Ok((queued_steps as usize, queued_tools as usize, queued_fx as usize, note));
     }
 
     let mut goals = Vec::new();
@@ -953,6 +1091,7 @@ fn summarize_dropped_try(
         .map(|s| shorten_line(s, 42))
         .unwrap_or_else(|| abandoned_attempt.to_string());
 
+    let snag = snag.or(recent_failure);
     let draft = if let Some(err_txt) = snag {
         format!("Skip '{}' ({}); hit trouble across {} cleared step(s).", first_goal, err_txt, step_total)
     } else if let Some(f_txt) = file_hint {
@@ -968,6 +1107,22 @@ fn summarize_dropped_try(
     };
 
     Ok((step_total, tool_total, fx_total, shorten_line(&draft, MAX_TIP_CHARS)))
+}
+
+/// Most recent failing tool call in this try, as a short "tool failed: reason" line
+fn recent_failure_note(db: &Connection, branch: &str, attempt: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT tool_name, output_text FROM tool_calls
+             WHERE branch = ?1 AND attempt = ?2 AND status != 'ok' ORDER BY id DESC LIMIT 1",
+            params![branch, attempt],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?
+        .map(|(tool, out)| {
+            let msg = out.map(|o| shorten_line(&o, 48)).unwrap_or_else(|| "error".into());
+            format!("{} failed: {}", tool, msg)
+        }))
 }
 
 pub fn preview_try_another(
@@ -1001,6 +1156,17 @@ pub fn undo_to_commit(
     commit_id: &str,
     force: bool,
 ) -> Result<(String, String)> {
+    let (branch, attempt, _) = undo_impl(repo_root, frog_path, commit_id, force, !force)?;
+    Ok((branch, attempt))
+}
+
+fn undo_impl(
+    repo_root: &Path,
+    frog_path: &Path,
+    commit_id: &str,
+    force: bool,
+    check_unsaved: bool,
+) -> Result<(String, String, usize)> {
     let db = open_db(frog_path)?;
     let (target_tree, node_branch, attempt_name): (String, String, String) = db
         .query_row(
@@ -1021,14 +1187,18 @@ pub fn undo_to_commit(
         );
     }
 
+    if check_unsaved {
+        guard_unsaved_changes(&db, repo_root, frog_path, &active_branch)?;
+    }
+
     git::restore_files_to_snapshot(repo_root, frog_path, &active_branch, &target_tree)?;
     db.execute("DELETE FROM steps WHERE commit_id IS NULL AND branch = ?1", params![active_branch])?;
     db.execute("DELETE FROM tool_calls WHERE commit_id IS NULL AND branch = ?1", params![active_branch])?;
-    let _ = sandbox::drop_actions_for_commits(&db, &active_branch, &[], true)?;
+    let dropped = sandbox::drop_actions_for_commits(&db, &active_branch, &[], true)?;
     db.execute("UPDATE commits SET cleared = 0 WHERE id = ?1", params![commit_id])?;
     set_branch_state(&db, &active_branch, &attempt_name, commit_id)?;
     sync_copilot_helper(&db, repo_root, frog_path, &active_branch)?;
-    Ok((active_branch, attempt_name))
+    Ok((active_branch, attempt_name, dropped))
 }
 
 pub fn try_another_from_commit(
@@ -1038,11 +1208,27 @@ pub fn try_another_from_commit(
     new_attempt: &str,
     lesson: Option<&str>,
     auto_note: bool,
+    force: bool,
 ) -> Result<TryAnotherResult> {
     let active_branch = git::current_branch_name(repo_root)?;
     let preview = preview_try_another(repo_root, frog_path, commit_id)?;
 
     let db = open_db(frog_path)?;
+    let node_branch: String = db
+        .query_row("SELECT branch FROM commits WHERE id = ?1", params![commit_id], |r| r.get(0))
+        .with_context(|| format!("Commit '{}' not found", commit_id))?;
+    if node_branch != active_branch && !force {
+        bail!(
+            "Commit [{}] is on branch '{}', while your repo is currently on branch '{}'. Switch branches (`git switch {}`) or pass --force.",
+            commit_id,
+            node_branch,
+            active_branch,
+            node_branch
+        );
+    }
+    if !force {
+        guard_unsaved_changes(&db, repo_root, frog_path, &active_branch)?;
+    }
     let (old_attempt, _) = get_branch_state(&db, &active_branch)?;
 
     for dead_id in &preview.cleared_commit_ids {
@@ -1052,7 +1238,8 @@ pub fn try_another_from_commit(
         sandbox::drop_actions_for_commits(&db, &active_branch, &preview.cleared_commit_ids, true)?;
 
     drop(db);
-    let _ = undo_to_commit(repo_root, frog_path, commit_id, false)?;
+    let (_, _, dropped_pending) = undo_impl(repo_root, frog_path, commit_id, true, false)?;
+    let dropped_fx = dropped_fx + dropped_pending;
 
     let db = open_db(frog_path)?;
     let clean_attempt = new_attempt.trim();
@@ -1193,6 +1380,10 @@ pub fn keep_commit_work(
         );
     }
 
+    if !force {
+        guard_unsaved_changes(&db, repo_root, frog_path, &active_branch)?;
+    }
+
     let (_, cur_commit) = get_branch_state(&db, &active_branch)?;
     let path = compute_current_path(&db, commit_id)?;
     let ready_actions = sandbox::list_kept_held_actions(
@@ -1251,6 +1442,7 @@ pub fn keep_commit_work(
         )?;
         set_branch_state(&db, &active_branch, &attempt_name, commit_id)?;
     }
+    let _ = agent::close_approvals(&db, "keep", commit_id, true, "Kept");
 
     sync_copilot_helper(&db, repo_root, frog_path, &active_branch)?;
 
@@ -1268,7 +1460,7 @@ pub fn keep_commit_work(
     })
 }
 
-fn collect_path_tips(db: &Connection, branch: &str, path: &[String]) -> Result<Vec<String>> {
+pub(crate) fn collect_path_tips(db: &Connection, branch: &str, path: &[String]) -> Result<Vec<String>> {
     if path.is_empty() {
         return Ok(Vec::new());
     }
@@ -1341,7 +1533,7 @@ fn build_copilot_block(db: &Connection, branch: &str) -> Result<(String, usize)>
         "{start}\n\
          ## Frog Helper [branch:{branch} | try:{attempt} | commit:{commit} | held:{held}]\n\
          Current progress: {summary}\n\
-         How to work: Call `save_commit` when a feature or step works (pass `model`, `prompt`, `steps`, and `tools` used with their args/outputs, or log tools via `log_tool`). Call `hold_action` before outside requests or risky commands.{tips}\n\
+         How to work: Call `save_commit` when a step works (pass `outcome` pass/fail if you ran tests). Call `hold_action` before outside requests or risky commands. Use `list_commits`/`get_diff` to review, `undo` (preview first) to roll back, `try_another` when stuck, and `request_approval` to ask the user to keep the run.{tips}\n\
          {end}",
         start = MARKER_START,
         branch = branch,
@@ -1517,6 +1709,7 @@ fn map_tool_row(r: &rusqlite::Row) -> rusqlite::Result<ToolCallRecord> {
         status: r.get(11)?,
         duration_ms: r.get(12)?,
         created_at: r.get(13)?,
+        session_id: r.get(14)?,
     })
 }
 
@@ -1588,7 +1781,7 @@ pub fn build_board_payload(
 
     let mut tc_stmt = db.prepare(
         "SELECT id, commit_id, branch, attempt, call_order, agent_name, agent_version, model,
-                tool_name, args_json, output_text, status, duration_ms, created_at
+                tool_name, args_json, output_text, status, duration_ms, created_at, session_id
          FROM tool_calls WHERE branch = ?1 ORDER BY call_order ASC, id ASC",
     )?;
     let mut tools_by_commit: HashMap<String, Vec<ToolCallRecord>> = HashMap::new();
@@ -1650,6 +1843,16 @@ pub fn build_board_payload(
     let mut step_stmt = db.prepare(
         "SELECT step_order, action_type, detail, created_at FROM steps WHERE commit_id = ?1 ORDER BY step_order ASC",
     )?;
+    type Extra = (Option<String>, Option<String>, Option<String>, Option<String>);
+    let mut extra_stmt = db.prepare(
+        "SELECT id, session_id, outcome, check_cmd, check_output FROM commits WHERE branch = ?1",
+    )?;
+    let mut extras: HashMap<String, Extra> = extra_stmt
+        .query_map(params![viewed_branch], |r| {
+            Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        })?
+        .filter_map(Result::ok)
+        .collect();
     let mut commits = Vec::new();
     let mut cleared_commits_count = 0usize;
 
@@ -1693,6 +1896,7 @@ pub fn build_board_payload(
         let held_count = action_counts_by_commit.get(&id).copied().unwrap_or(0);
         let l_notes = notes_by_commit.remove(&id).unwrap_or_default();
         let t_calls = tools_by_commit.remove(&id).unwrap_or_default();
+        let (session_id, outcome, check_cmd, check_output) = extras.remove(&id).unwrap_or_default();
 
         commits.push(CommitNode {
             id,
@@ -1716,6 +1920,10 @@ pub fn build_board_payload(
             tool_calls: t_calls,
             created_at,
             steps,
+            session_id,
+            outcome,
+            check_cmd,
+            check_output,
         });
     }
 
@@ -1740,6 +1948,9 @@ pub fn build_board_payload(
     let starter = build_fresh_chat_starter(&db, &viewed_branch)?;
     let prompt_chars = preview.len();
     let prompt_tokens_est = (prompt_chars + 3) / 4;
+    let sessions = agent::list_sessions(&db, &viewed_branch)?;
+    let tries = agent::compare_tries(&db, &viewed_branch)?;
+    let goal = agent::current_goal(&db, &viewed_branch);
 
     Ok(BoardPayload {
         repo_root: repo_root.to_string_lossy().to_string(),
@@ -1768,6 +1979,11 @@ pub fn build_board_payload(
             max_tips: MAX_ACTIVE_TIPS,
             cleared_commits_count,
         },
+        sessions,
+        tries,
+        approvals: agent::list_approvals(&db, false)?,
+        budget: agent::budget_status(&db)?,
+        goal,
     })
 }
 
@@ -1876,75 +2092,124 @@ pub fn build_compact_check(
     ))
 }
 
-pub fn print_history(repo_root: &Path, frog_path: &Path, all_branches: bool) -> Result<()> {
+#[derive(Debug, Serialize, Clone)]
+pub struct CommitSummary {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub branch: String,
+    pub attempt: String,
+    pub summary: String,
+    pub agent_name: Option<String>,
+    pub model: Option<String>,
+    pub lesson: Option<String>,
+    pub kept_version: Option<String>,
+    pub cleared: bool,
+    pub current: bool,
+    pub in_current_path: bool,
+    pub additions: i64,
+    pub deletions: i64,
+    pub tool_calls: i64,
+    pub failed_tools: i64,
+    pub session_id: Option<String>,
+    pub outcome: Option<String>,
+    pub created_at: String,
+}
+
+/// Checkpoints newest-first, for the current branch (or every branch)
+pub fn list_commits(repo_root: &Path, frog_path: &Path, all_branches: bool) -> Result<Vec<CommitSummary>> {
     let db = open_db(frog_path)?;
     let active_branch = git::current_branch_name(repo_root)?;
     let (_, cur_commit) = get_branch_state(&db, &active_branch)?;
     let path = compute_current_path(&db, &cur_commit)?;
     let path_set: HashSet<&str> = path.iter().map(String::as_str).collect();
 
+    let cols = "c.id, c.parent_id, c.branch, c.attempt, c.summary, c.agent_name, c.model, c.lesson, c.kept_version,
+                c.cleared, c.additions, c.deletions, c.session_id, c.outcome, c.created_at,
+                (SELECT COUNT(*) FROM tool_calls t WHERE t.commit_id = c.id),
+                (SELECT COUNT(*) FROM tool_calls t WHERE t.commit_id = c.id AND t.status != 'ok')";
     let sql = if all_branches {
-        "SELECT id, parent_id, branch, attempt, summary, agent_name, model, lesson, kept_version, cleared, additions, deletions FROM commits ORDER BY rowid DESC"
+        format!("SELECT {} FROM commits c ORDER BY c.rowid DESC", cols)
     } else {
-        "SELECT id, parent_id, branch, attempt, summary, agent_name, model, lesson, kept_version, cleared, additions, deletions FROM commits WHERE branch = ?1 ORDER BY rowid DESC"
+        format!("SELECT {} FROM commits c WHERE c.branch = ?1 ORDER BY c.rowid DESC", cols)
     };
-
-    let mut stmt = db.prepare(sql)?;
+    let mut stmt = db.prepare(&sql)?;
     let mapper = |r: &rusqlite::Row| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, Option<String>>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, Option<String>>(5)?,
-            r.get::<_, Option<String>>(6)?,
-            r.get::<_, Option<String>>(7)?,
-            r.get::<_, Option<String>>(8)?,
-            r.get::<_, i64>(9)?,
-            r.get::<_, i64>(10)?,
-            r.get::<_, i64>(11)?,
-        ))
+        let id: String = r.get(0)?;
+        let branch: String = r.get(2)?;
+        let cleared_raw: i64 = r.get(9)?;
+        let on_path = branch == active_branch && path_set.contains(id.as_str());
+        Ok(CommitSummary {
+            current: id == cur_commit && branch == active_branch,
+            in_current_path: on_path,
+            cleared: cleared_raw != 0 && !on_path,
+            id,
+            parent_id: r.get(1)?,
+            branch,
+            attempt: r.get(3)?,
+            summary: r.get(4)?,
+            agent_name: r.get(5)?,
+            model: r.get(6)?,
+            lesson: r.get(7)?,
+            kept_version: r.get(8)?,
+            additions: r.get(10)?,
+            deletions: r.get(11)?,
+            session_id: r.get(12)?,
+            outcome: r.get(13)?,
+            created_at: r.get(14)?,
+            tool_calls: r.get(15)?,
+            failed_tools: r.get(16)?,
+        })
     };
-
-    let rows: Vec<_> = if all_branches {
+    let rows: Vec<CommitSummary> = if all_branches {
         stmt.query_map([], mapper)?.filter_map(Result::ok).collect()
     } else {
         stmt.query_map(params![active_branch], mapper)?.filter_map(Result::ok).collect()
     };
+    Ok(rows)
+}
 
-    println!("--- Frog Commit Log [repo: {} | branch: {}] ---", repo_root.display(), active_branch);
-    for (id, parent, br, attempt, summary, agent, model, lesson, kept, cleared, adds, dels) in rows {
-        let cur_tag = if id == cur_commit && br == active_branch { " <-- CURRENT" } else { "" };
-        let kept_tag = kept.map(|v| format!(" [KEPT: {}]", v)).unwrap_or_default();
-        let cleared_tag = if cleared != 0 && !path_set.contains(id.as_str()) { " [CLEARED]" } else { "" };
-        let tool_cnt: i64 = db
-            .query_row("SELECT COUNT(*) FROM tool_calls WHERE commit_id = ?1", params![id], |r| r.get(0))
-            .unwrap_or(0);
-        let agent_str = match (agent, model) {
+pub fn format_history(repo_root: &Path, frog_path: &Path, all_branches: bool) -> Result<String> {
+    let active_branch = git::current_branch_name(repo_root)?;
+    let rows = list_commits(repo_root, frog_path, all_branches)?;
+    let mut out = format!(
+        "--- Frog Commit Log [repo: {} | branch: {}] ---\n",
+        repo_root.display(),
+        active_branch
+    );
+    for c in rows {
+        let cur_tag = if c.current { " <-- CURRENT" } else { "" };
+        let kept_tag = c.kept_version.map(|v| format!(" [KEPT: {}]", v)).unwrap_or_default();
+        let cleared_tag = if c.cleared { " [CLEARED]" } else { "" };
+        let outcome_tag = match c.outcome.as_deref() {
+            Some("pass") => " [PASS]",
+            Some("fail") => " [FAIL]",
+            _ => "",
+        };
+        let agent_str = match (c.agent_name, c.model) {
             (Some(a), Some(m)) => format!(" agent:{}/{}", a, m),
             (Some(a), None) => format!(" agent:{}", a),
             (None, Some(m)) => format!(" model:{}", m),
             _ => String::new(),
         };
-        println!(
-            "* [{}] branch:{} try:\"{}\" after:{}{} tools:{} (+{}/-{} lines){}{}{}\n    {}",
-            id,
-            br,
-            attempt,
-            parent.unwrap_or_else(|| "start".into()),
+        out.push_str(&format!(
+            "* [{}] branch:{} try:\"{}\" after:{}{} tools:{} (+{}/-{} lines){}{}{}{}\n    {}\n",
+            c.id,
+            c.branch,
+            c.attempt,
+            c.parent_id.unwrap_or_else(|| "start".into()),
             agent_str,
-            tool_cnt,
-            adds,
-            dels,
+            c.tool_calls,
+            c.additions,
+            c.deletions,
+            outcome_tag,
             kept_tag,
             cleared_tag,
             cur_tag,
-            summary
-        );
-        if let Some(l) = lesson {
-            println!("    Avoid: {}", l);
+            c.summary
+        ));
+        if let Some(l) = c.lesson {
+            out.push_str(&format!("    Avoid: {}\n", l));
         }
     }
-    Ok(())
+    Ok(out)
 }

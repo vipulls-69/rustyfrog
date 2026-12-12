@@ -1,9 +1,8 @@
 use crate::db::{self, AgentMeta, ToolCallInput};
-use crate::{git, sandbox};
+use crate::{agent, git, sandbox};
 use anyhow::{bail, Result};
 use serde_json::{json, Map, Value};
 use std::fs;
-use std::io::Read;
 use std::path::Path;
 use tiny_http::{Header, Method, Response, Server};
 
@@ -223,6 +222,7 @@ pub fn run_web_ui(
                 let record_history = v["record_history"].as_bool().unwrap_or(true);
                 let run_held = v["run_held"].as_bool().unwrap_or(true);
                 let fresh_board = v["fresh_board"].as_bool().unwrap_or(false);
+                let force = v["force"].as_bool().unwrap_or(false);
                 let outcome = db::keep_commit_work(
                     repo_root,
                     frog_path,
@@ -231,7 +231,7 @@ pub fn run_web_ui(
                     record_history,
                     run_held,
                     fresh_board,
-                    false,
+                    force,
                 )?;
                 Ok((200, "application/json", serde_json::to_string(&outcome)?))
             }
@@ -251,8 +251,8 @@ pub fn run_web_ui(
                     status: v["status"].as_str().map(String::from),
                     duration_ms: v["duration_ms"].as_i64(),
                     agent_name: v["agent_name"].as_str().map(String::from),
-                    agent_version: None,
                     model: v["model"].as_str().map(String::from),
+                    ..Default::default()
                 };
                 let id = db::queue_tool_call(repo_root, frog_path, &input)?;
                 Ok((200, "application/json", serde_json::to_string(&json!({ "ok": true, "tool_call_id": id }))?))
@@ -267,9 +267,10 @@ pub fn run_web_ui(
                     .unwrap_or_default();
                 let meta = AgentMeta {
                     agent_name: v["agent_name"].as_str().map(String::from),
-                    agent_version: None,
                     model: v["model"].as_str().map(String::from),
                     prompt: v["prompt"].as_str().map(String::from),
+                    outcome: v["outcome"].as_str().filter(|s| !s.is_empty()).map(String::from),
+                    ..Default::default()
                 };
                 let (id, branch, attempt, adds, dels, tool_cnt) =
                     db::save_commit(repo_root, frog_path, summary, &steps, &[], lesson, &meta)?;
@@ -300,7 +301,8 @@ pub fn run_web_ui(
                 let attempt = v["attempt"].as_str().unwrap_or("New try");
                 let lesson = v["lesson"].as_str();
                 let auto_note = v["auto_note"].as_bool().unwrap_or(false);
-                let out = db::try_another_from_commit(repo_root, frog_path, commit_id, attempt, lesson, auto_note)?;
+                let force = v["force"].as_bool().unwrap_or(false);
+                let out = db::try_another_from_commit(repo_root, frog_path, commit_id, attempt, lesson, auto_note, force)?;
                 Ok((200, "application/json", serde_json::to_string(&out)?))
             }
             (&Method::Post, "/api/lesson") => {
@@ -353,6 +355,37 @@ pub fn run_web_ui(
                     }
                     _ => bail!("Unknown action '{}'", action),
                 }
+            }
+            (&Method::Post, "/api/approval") => {
+                let v: Value = serde_json::from_str(&body)?;
+                let id = v["id"].as_i64().unwrap_or(0);
+                let approve = v["approve"].as_bool().unwrap_or(false);
+                let a = agent::decide_approval(repo_root, frog_path, id, approve)?;
+                Ok((200, "application/json", serde_json::to_string(&a)?))
+            }
+            (&Method::Post, "/api/budget") => {
+                let v: Value = serde_json::from_str(&body)?;
+                let conn = db::open_db(frog_path)?;
+                if v["off"].as_bool().unwrap_or(false) {
+                    agent::clear_budget(&conn)?;
+                } else if v["reset"].as_bool().unwrap_or(false) {
+                    agent::reset_budget_baseline(&conn)?;
+                } else {
+                    agent::set_budget(
+                        &conn,
+                        v["max_tools"].as_i64(),
+                        v["max_checkpoints"].as_i64(),
+                        v["max_minutes"].as_i64(),
+                    )?;
+                }
+                Ok((200, "application/json", serde_json::to_string(&agent::budget_status(&conn)?)?))
+            }
+            (&Method::Post, "/api/goal") => {
+                let v: Value = serde_json::from_str(&body)?;
+                let conn = db::open_db(frog_path)?;
+                let branch = git::current_branch_name(repo_root)?;
+                agent::set_goal(&conn, &branch, None, v["goal"].as_str().unwrap_or(""), true)?;
+                Ok((200, "application/json", serde_json::to_string(&json!({ "ok": true }))?))
             }
             (&Method::Post, "/api/mock-rule") => {
                 let v: Value = serde_json::from_str(&body)?;

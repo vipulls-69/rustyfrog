@@ -15,67 +15,59 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="topbar-left">
+    <nav class="topbar-left crumbs">
       <div class="logo">
         <span class="logo-glyph">◈</span>
         <span>Frog</span>
       </div>
-
-      <span class="badge" id="repo-badge" title="Current repo folder">repo: .</span>
-
-      <div class="branch-switcher" title="Switch viewed repo branch">
-        <span class="label-muted">branch:</span>
+      <span class="crumb-sep">/</span>
+      <span class="crumb" id="repo-badge" data-tip="Current repo folder">.</span>
+      <span class="crumb-sep">/</span>
+      <div class="branch-switcher" data-tip="Switch viewed branch">
         <select id="branch-select"></select>
       </div>
-
-      <span class="badge badge-fork" id="attempt-badge">try: First try</span>
-      <span class="badge badge-head" id="commit-badge">commit: start</span>
-    </div>
+      <span class="crumb-sep">/</span>
+      <span class="crumb crumb-muted" id="attempt-badge" data-tip="Current try">First try</span>
+      <span class="crumb-commit" id="commit-badge" data-tip="Checkpoint your files match now">start</span>
+    </nav>
 
     <div class="topbar-right">
-      <button class="sandbox-pill" id="sandbox-pill" title="Outside actions held safely until you keep the commit (3 or S)">
-        <span>⛨</span>
-        <span id="sandbox-text">0 held</span>
-      </button>
-
-      <button class="token-pill" id="token-pill" title="Copilot helper size & avoid-notes (4)">
-        <span class="token-dot"></span>
-        <span id="token-text">~0 tok</span>
-      </button>
-
-      <button class="btn btn-ghost" id="btn-theme" title="Toggle Light / Dark Theme (T)">
-        <span id="theme-icon">◐</span>
-        <span id="theme-label">Theme</span>
-        <kbd>T</kbd>
-      </button>
-
-      <button class="btn btn-ghost" id="btn-shortcuts" title="Keyboard Shortcuts Guide (?)">
-        <span>Shortcuts</span>
-        <kbd>?</kbd>
-      </button>
-
-      <button class="btn btn-ghost" id="btn-palette" title="Find commits, tools, or rules (Ctrl+K / Cmd+K)">
-        <span>Find</span>
+      <button class="search-btn" id="btn-palette" data-tip="Find checkpoints, tools, or notes (Ctrl+K / Cmd+K)">
+        <span>Search…</span>
         <kbd>⌘K</kbd>
       </button>
 
-      <button class="btn" id="btn-open-tool" title="Record Tool Call (L)">
-        <span>+ Tool</span>
-        <kbd>L</kbd>
+      <button class="status-pill" id="budget-pill" style="display:none;" data-tip="Agent budget. When it runs out, tools are held until you approve more.">
+        <span class="status-dot"></span>
+        <span id="budget-text">budget</span>
       </button>
 
-      <button class="btn" id="btn-open-step" title="Note a Step (E)">
-        <span>+ Step</span>
-        <kbd>E</kbd>
+      <button class="status-pill" id="sandbox-pill" data-tip="Outside actions held until you accept the run (S)">
+        <span class="status-dot"></span>
+        <span id="sandbox-text">0 held</span>
       </button>
 
-      <button class="btn btn-primary" id="btn-open-cp" title="Save Commit (N)">
-        <span>+ Save Commit</span>
-        <kbd>N</kbd>
+      <button class="status-pill" id="token-pill" data-tip="Agent context size and avoid notes">
+        <span class="status-dot"></span>
+        <span id="token-text">~0 tok</span>
       </button>
+
+      <button class="icon-btn" id="btn-shortcuts" data-tip="Keyboard shortcuts (?)">?</button>
+
+      <button class="icon-btn" id="btn-theme" data-tip="Toggle light / dark theme (T)">
+        <span id="theme-icon">◐</span>
+        <span id="theme-label" hidden>Theme</span>
+      </button>
+
+      <span class="topbar-divider"></span>
+
+      <button class="btn btn-ghost" id="btn-open-tool" data-tip="Log a tool call by hand. Agent hooks do this for you (L)">Log tool</button>
+      <button class="btn btn-ghost" id="btn-open-step" data-tip="Add a step note (E)">Add step</button>
+      <button class="btn btn-primary" id="btn-open-cp" data-tip="Save a checkpoint of your files now (N)">Save checkpoint</button>
     </div>
   </header>
 
+  <div id="approval-banner" class="banner banner-approval" style="display:none;"></div>
   <div id="readonly-banner" class="banner banner-info" style="display:none;"></div>
   <div id="fork-handoff-banner" class="banner banner-clean" style="display:none;"></div>
   <div id="pending-banner" class="banner banner-amber" style="display:none;"></div>
@@ -92,33 +84,27 @@
 
       <div class="canvas-dock">
         <div class="dock-group">
-          <button class="hud-btn" id="zoom-out" title="Zoom out (-)">−</button>
-          <button class="hud-btn" id="zoom-reset" title="Reset zoom">100%</button>
-          <button class="hud-btn" id="zoom-in" title="Zoom in (+)">+</button>
-          <button class="hud-btn" id="zoom-fit" title="Fit board (0)">Fit <kbd>0</kbd></button>
+          <button class="hud-btn" id="zoom-out" data-tip="Zoom out (-)">−</button>
+          <button class="hud-btn" id="zoom-reset" data-tip="Reset zoom">100%</button>
+          <button class="hud-btn" id="zoom-in" data-tip="Zoom in (+)">+</button>
+          <button class="hud-btn" id="zoom-fit" data-tip="Fit board (0)">Fit</button>
         </div>
 
         <div class="dock-divider"></div>
 
-        <div class="shortcut-strip" id="hud-shortcuts-btn" title="Click or press ? for all shortcuts">
-          <span class="strip-item"><kbd>←</kbd><kbd>→</kbd> Commit</span>
-          <span class="strip-item"><kbd>F</kbd> Try Another</span>
-          <span class="strip-item"><kbd>D</kbd> VS Code</span>
-          <span class="strip-item"><kbd>M</kbd> Keep Commit</span>
-          <span class="strip-item"><kbd>R</kbd> Undo</span>
-          <span class="strip-item"><kbd>⇧</kbd>+Click Compare</span>
-          <span class="strip-more"><kbd>?</kbd> All Keys</span>
-        </div>
+        <button class="hud-btn hud-link" id="hud-shortcuts-btn" data-tip="Press ? for all shortcuts">Shortcuts</button>
       </div>
     </section>
 
     <aside class="inspector">
       <nav class="tabs">
-        <button class="tab active" data-tab="timeline">Steps &amp; Tools <kbd>1</kbd></button>
-        <button class="tab" data-tab="diff">What Changed <kbd>2</kbd></button>
-        <button class="tab" data-tab="sandbox" id="tab-sandbox-btn">Safe Hold <kbd>3</kbd></button>
-        <button class="tab" data-tab="tokens">Copilot <kbd>4</kbd></button>
+        <button class="tab active" data-tab="timeline" data-tip="The run: goal, what the agent did at this checkpoint, Accept / Reject (1)">Run</button>
+        <button class="tab" data-tab="diff" data-tip="Files the selected checkpoint changed (2)">Files</button>
+        <button class="tab" data-tab="tries" data-tip="Compare tries side by side, plus agent sessions (3)">Tries</button>
+        <button class="tab" data-tab="sandbox" id="tab-sandbox-btn" data-tip="Held actions, approvals and the agent budget (4)">Held</button>
+        <button class="tab" data-tab="tokens" data-tip="What the agent reads from Frog, plus avoid notes (5)">Context</button>
       </nav>
+      <div class="tab-hint" id="tab-hint"></div>
       <div class="inspector-body" id="inspector-body"></div>
     </aside>
   </main>
@@ -127,10 +113,10 @@
   <div class="modal-backdrop" id="modal-cp" style="display:none;">
     <div class="modal">
       <div class="modal-header">
-        <h3>Save Commit Snapshot</h3>
+        <h3>Save checkpoint</h3>
         <button class="btn-close" data-close="modal-cp">✕</button>
       </div>
-      <label class="field-label">Commit Summary</label>
+      <label class="field-label">Summary</label>
       <input id="cp-summary" placeholder="e.g. Sign-in page validates inputs cleanly" />
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
         <div>
@@ -142,15 +128,27 @@
           <input id="cp-model" placeholder="e.g. claude-sonnet-4" />
         </div>
       </div>
-      <label class="field-label">Task / Prompt Context (optional)</label>
-      <input id="cp-prompt" placeholder="User prompt or objective for this commit..." />
+      <div style="display:grid;grid-template-columns:2fr 1fr;gap:8px;">
+        <div>
+          <label class="field-label">Goal / prompt (optional)</label>
+          <input id="cp-prompt" placeholder="What the agent was asked to do" />
+        </div>
+        <div>
+          <label class="field-label">Outcome (optional)</label>
+          <select id="cp-outcome">
+            <option value="" selected>Not checked</option>
+            <option value="pass">Tests pass</option>
+            <option value="fail">Tests fail</option>
+          </select>
+        </div>
+      </div>
       <label class="field-label">Steps taken (one per line — optional tags: edit:, test:, cmd:, did:)</label>
       <textarea id="cp-steps" rows="3" placeholder="edit: Added form validation on sign-in&#10;test: Tested wrong password message"></textarea>
       <label class="field-label">Anything to avoid later? (optional)</label>
       <input id="cp-rule" placeholder="e.g. Don't reload the whole page on form error" />
       <div class="modal-actions">
         <button class="btn" data-close="modal-cp">Cancel <kbd>Esc</kbd></button>
-        <button class="btn btn-primary" id="cp-submit">Save Commit</button>
+        <button class="btn btn-primary" id="cp-submit">Save checkpoint</button>
       </div>
     </div>
   </div>
@@ -213,12 +211,12 @@
     </div>
   </div>
 
-  <!-- Find Commits Palette -->
+  <!-- Find Checkpoints Palette -->
   <div class="modal-backdrop" id="modal-palette" style="display:none;">
     <div class="modal palette-modal">
       <div class="palette-search-row">
         <span class="label-muted">⌘K</span>
-        <input id="palette-input" placeholder="Search commits, agents, tools, steps, or avoid-notes..." />
+        <input id="palette-input" placeholder="Search checkpoints, agents, sessions, tools, steps, or avoid notes..." />
       </div>
       <div id="palette-results" class="palette-results"></div>
     </div>
@@ -237,34 +235,34 @@
 
       <div class="shortcuts-grid">
         <div class="shortcut-section">
-          <div class="sec-label">1. Commits, Tools &amp; Tries</div>
-          <div class="sc-row"><span>Save a Commit</span><span><kbd>N</kbd></span></div>
-          <div class="sc-row"><span>Record Tool Call</span><span><kbd>L</kbd></span></div>
-          <div class="sc-row"><span>Note a Step</span><span><kbd>E</kbd></span></div>
-          <div class="sc-row"><span>Try Another Way (Clear Mess)</span><span><kbd>F</kbd></span></div>
-          <div class="sc-row"><span>Undo Files to Commit</span><span><kbd>R</kbd></span></div>
+          <div class="sec-label">1. Runs &amp; Tries</div>
+          <div class="sc-row"><span>Accept Run (keep)</span><span><kbd>M</kbd></span></div>
+          <div class="sc-row"><span>Reject Run (back to parent)</span><span><kbd>X</kbd></span></div>
+          <div class="sc-row"><span>Retry From Here</span><span><kbd>F</kbd></span></div>
+          <div class="sc-row"><span>Restore Files to Checkpoint</span><span><kbd>R</kbd></span></div>
+          <div class="sc-row"><span>Save a Checkpoint</span><span><kbd>N</kbd></span></div>
         </div>
 
         <div class="shortcut-section">
-          <div class="sec-label">2. Changes, Keep &amp; Safe Hold</div>
+          <div class="sec-label">2. Changes &amp; Held Actions</div>
           <div class="sc-row"><span>Show Changes in VS Code</span><span><kbd>D</kbd></span></div>
-          <div class="sc-row"><span>Compare Two Commits</span><span><kbd>Shift</kbd> + <kbd>Click</kbd></span></div>
-          <div class="sc-row"><span>Keep This Commit</span><span><kbd>M</kbd></span></div>
-          <div class="sc-row"><span>Open Safe Hold</span><span><kbd>S</kbd></span></div>
+          <div class="sc-row"><span>Compare Two Checkpoints</span><span><kbd>Shift</kbd> + <kbd>Click</kbd></span></div>
+          <div class="sc-row"><span>Open Held Actions</span><span><kbd>S</kbd></span></div>
+          <div class="sc-row"><span>Log Tool / Add Step</span><span><kbd>L</kbd> / <kbd>E</kbd></span></div>
         </div>
 
         <div class="shortcut-section">
           <div class="sec-label">3. Moving Around the Board</div>
-          <div class="sc-row"><span>Previous Commit</span><span><kbd>←</kbd></span></div>
-          <div class="sc-row"><span>Next Commit</span><span><kbd>→</kbd></span></div>
+          <div class="sc-row"><span>Previous Checkpoint</span><span><kbd>←</kbd></span></div>
+          <div class="sc-row"><span>Next Checkpoint</span><span><kbd>→</kbd></span></div>
           <div class="sc-row"><span>Zoom In / Zoom Out</span><span><kbd>+</kbd> / <kbd>−</kbd></span></div>
           <div class="sc-row"><span>Fit Full Board</span><span><kbd>0</kbd></span></div>
         </div>
 
         <div class="shortcut-section">
           <div class="sec-label">4. Views, Theme &amp; Find</div>
-          <div class="sc-row"><span>Switch Side Tabs</span><span><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></span></div>
-          <div class="sc-row"><span>Find Commits &amp; Tools</span><span><kbd>Ctrl/⌘</kbd> + <kbd>K</kbd></span></div>
+          <div class="sc-row"><span>Run / Files / Tries / Held / Context</span><span><kbd>1</kbd>–<kbd>5</kbd></span></div>
+          <div class="sc-row"><span>Find Checkpoints &amp; Tools</span><span><kbd>Ctrl/⌘</kbd> + <kbd>K</kbd></span></div>
           <div class="sc-row"><span>Light / Dark Theme</span><span><kbd>T</kbd></span></div>
           <div class="sc-row"><span>Close Box / Exit Compare</span><span><kbd>Esc</kbd></span></div>
         </div>

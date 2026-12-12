@@ -23,6 +23,38 @@ pub struct HeldActionRecord {
     pub created_at: String,
     pub completed_at: Option<String>,
     pub in_current_path: bool,
+    pub risk: String,
+}
+
+/// Rough risk class so people know which held actions to review first:
+/// `destructive` > `network` > `writes-files` > `read-only`
+pub fn risk_label(kind: &str, method: &str, target: &str) -> &'static str {
+    if kind != "cmd" {
+        return match method.to_uppercase().as_str() {
+            "GET" | "HEAD" | "OPTIONS" => "read-only",
+            "DELETE" => "destructive",
+            _ => "network",
+        };
+    }
+    let t = format!(" {} ", target.to_lowercase());
+    const DESTRUCTIVE: &[&str] = &[
+        " rm ", " rmdir ", " del ", "drop ", "delete", "truncate", "--force", " -f ", "push -f",
+        "reset --hard", "mkfs", " dd ", "shutdown", "reboot", " kill", "clean -fd",
+    ];
+    const NETWORK: &[&str] = &[
+        "curl", "wget", "http://", "https://", " ssh ", " scp ", "git push", "publish", "deploy",
+        "kubectl", "docker push", "terraform apply", "aws ", "gcloud ", "az ",
+    ];
+    const READ_ONLY: &[&str] = &[" ls ", " cat ", " echo ", "git status", "git log", "git diff", " grep ", " pwd "];
+    if DESTRUCTIVE.iter().any(|k| t.contains(k)) {
+        "destructive"
+    } else if NETWORK.iter().any(|k| t.contains(k)) {
+        "network"
+    } else if READ_ONLY.iter().any(|k| t.starts_with(k)) {
+        "read-only"
+    } else {
+        "writes-files"
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -216,6 +248,7 @@ pub fn drop_single_action(db: &Connection, action_id: i64) -> Result<()> {
          WHERE id = ?1 AND status = 'held'",
         params![action_id],
     )?;
+    let _ = crate::agent::close_approvals(db, "action", &action_id.to_string(), false, "Dropped");
     Ok(())
 }
 
@@ -239,14 +272,18 @@ pub fn list_branch_actions(
             Some(cid) => path_set.contains(cid),
             None => attempt == active_attempt,
         };
+        let kind: String = r.get(4)?;
+        let method: String = r.get(5)?;
+        let target: String = r.get(6)?;
         Ok(HeldActionRecord {
             id: r.get(0)?,
             commit_id,
             branch: r.get(2)?,
             attempt,
-            kind: r.get(4)?,
-            method: r.get(5)?,
-            target: r.get(6)?,
+            risk: risk_label(&kind, &method, &target).to_string(),
+            kind,
+            method,
+            target,
             headers: r.get(7)?,
             payload: r.get(8)?,
             status: r.get(9)?,
@@ -412,6 +449,13 @@ pub fn run_held_actions(
         } else {
             summary.failed += 1;
         }
+        let _ = crate::agent::close_approvals(
+            db,
+            "action",
+            &act.id.to_string(),
+            true,
+            &format!("{}: {}", next_status, note),
+        );
         summary.notes.push(format!("[#{} {} {}] → {}", act.id, act.method, act.target, note));
     }
     Ok(summary)
@@ -429,14 +473,18 @@ pub fn run_single_action_by_id(
              FROM held_actions WHERE id = ?1",
             params![action_id],
             |r| {
+                let kind: String = r.get(4)?;
+                let method: String = r.get(5)?;
+                let target: String = r.get(6)?;
                 Ok(HeldActionRecord {
                     id: r.get(0)?,
                     commit_id: r.get(1)?,
                     branch: r.get(2)?,
                     attempt: r.get(3)?,
-                    kind: r.get(4)?,
-                    method: r.get(5)?,
-                    target: r.get(6)?,
+                    risk: risk_label(&kind, &method, &target).to_string(),
+                    kind,
+                    method,
+                    target,
                     headers: r.get(7)?,
                     payload: r.get(8)?,
                     status: r.get(9)?,

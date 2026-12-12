@@ -13,8 +13,9 @@ pub const PROTECTED_FILES: &[&str] = &[
     ".github/copilot-instructions.md",
     ".vscode/mcp.json",
     ".mcp.json",
+    ".claude/settings.local.json",
 ];
-const EMPTY_TREE_HASH: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+pub const EMPTY_TREE_HASH: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const MAX_VSCODE_DIFF_TABS: usize = 12;
 
 #[derive(Debug, Serialize, Clone, Default)]
@@ -196,13 +197,8 @@ fn strip_excluded_from_index(repo_root: &Path, index_file: &Path, has_base: bool
     }
 }
 
-pub fn capture_files(
-    repo_root: &Path,
-    frog_path: &Path,
-    branch: &str,
-    summary: &str,
-    parent_ref: Option<&str>,
-) -> Result<(String, String)> {
+/// Write the current working files (minus ignored/protected files) as a Git tree and return its id
+fn snapshot_tree(repo_root: &Path, frog_path: &Path, branch: &str) -> Result<String> {
     let work_table = frog_path.join(format!("work_table_{}", sanitize_segment(branch)));
     let has_base = has_base_commit(repo_root);
 
@@ -231,7 +227,54 @@ pub fn capture_files(
     if !tree_out.status.success() {
         bail!("Could not save file snapshot");
     }
-    let tree_id = String::from_utf8(tree_out.stdout)?.trim().to_string();
+    Ok(String::from_utf8(tree_out.stdout)?.trim().to_string())
+}
+
+/// Tree id of the repo's HEAD commit, if there is one
+pub fn head_tree(repo_root: &Path) -> Option<String> {
+    if !has_base_commit(repo_root) {
+        return None;
+    }
+    let out = git_cmd(repo_root).args(["rev-parse", "HEAD^{tree}"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Files whose working copy differs from `base_tree` (ignored and protected files are skipped)
+pub fn unsaved_changes(
+    repo_root: &Path,
+    frog_path: &Path,
+    branch: &str,
+    base_tree: &str,
+) -> Result<Vec<String>> {
+    let current_tree = snapshot_tree(repo_root, frog_path, branch)?;
+    if current_tree == base_tree {
+        return Ok(Vec::new());
+    }
+    let out = git_cmd(repo_root)
+        .args(["diff-tree", "-r", "--name-only", base_tree, &current_tree])
+        .output()?;
+    if !out.status.success() {
+        bail!("Could not compare working files to the saved commit");
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && !is_ignored_or_protected(repo_root, p))
+        .map(String::from)
+        .collect())
+}
+
+pub fn capture_files(
+    repo_root: &Path,
+    frog_path: &Path,
+    branch: &str,
+    summary: &str,
+    parent_ref: Option<&str>,
+) -> Result<(String, String)> {
+    let tree_id = snapshot_tree(repo_root, frog_path, branch)?;
 
     let mut commit_cmd = git_cmd(repo_root);
     commit_cmd.args(["commit-tree", &tree_id, "-m", summary]);
@@ -356,17 +399,17 @@ pub fn keep_snapshot_in_repo(
         .output();
 
     // Keep Frog/Copilot helper files out of real repo commits (while allowing user's .gitignore if they modified it)
-    let internal_configs = [".github/copilot-instructions.md", ".vscode/mcp.json", ".mcp.json"];
+    let internal_configs: Vec<&str> = PROTECTED_FILES.iter().copied().filter(|f| *f != ".gitignore").collect();
     let has_base = has_base_commit(repo_root);
     if has_base {
         let _ = git_cmd(repo_root)
             .args(["reset", "-q", "HEAD", "--"])
-            .args(internal_configs)
+            .args(&internal_configs)
             .output();
     } else {
         let _ = git_cmd(repo_root)
             .args(["rm", "--cached", "-q", "--ignore-unmatch", "--"])
-            .args(internal_configs)
+            .args(&internal_configs)
             .output();
     }
 
