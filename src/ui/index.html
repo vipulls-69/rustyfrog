@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Frog — Builder Workspace</title>
+  <script>
+    (function () {
+      const saved = localStorage.getItem("frog-theme");
+      const sysLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+      document.documentElement.dataset.theme = saved || (sysLight ? "light" : "dark");
+    })();
+  </script>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="logo">
+        <span class="logo-glyph">◈</span>
+        <span>Frog</span>
+      </div>
+
+      <span class="badge" id="repo-badge" title="Current repo folder">repo: .</span>
+
+      <div class="branch-switcher" title="Switch viewed repo branch">
+        <span class="label-muted">branch:</span>
+        <select id="branch-select"></select>
+      </div>
+
+      <span class="badge badge-fork" id="attempt-badge">try: First try</span>
+      <span class="badge badge-head" id="commit-badge">commit: start</span>
+    </div>
+
+    <div class="topbar-right">
+      <button class="sandbox-pill" id="sandbox-pill" title="Outside actions held safely until you keep the commit (3 or S)">
+        <span>⛨</span>
+        <span id="sandbox-text">0 held</span>
+      </button>
+
+      <button class="token-pill" id="token-pill" title="Copilot helper size & avoid-notes (4)">
+        <span class="token-dot"></span>
+        <span id="token-text">~0 tok</span>
+      </button>
+
+      <button class="btn btn-ghost" id="btn-theme" title="Toggle Light / Dark Theme (T)">
+        <span id="theme-icon">◐</span>
+        <span id="theme-label">Theme</span>
+        <kbd>T</kbd>
+      </button>
+
+      <button class="btn btn-ghost" id="btn-shortcuts" title="Keyboard Shortcuts Guide (?)">
+        <span>Shortcuts</span>
+        <kbd>?</kbd>
+      </button>
+
+      <button class="btn btn-ghost" id="btn-palette" title="Find commits, tools, or rules (Ctrl+K / Cmd+K)">
+        <span>Find</span>
+        <kbd>⌘K</kbd>
+      </button>
+
+      <button class="btn" id="btn-open-tool" title="Record Tool Call (L)">
+        <span>+ Tool</span>
+        <kbd>L</kbd>
+      </button>
+
+      <button class="btn" id="btn-open-step" title="Note a Step (E)">
+        <span>+ Step</span>
+        <kbd>E</kbd>
+      </button>
+
+      <button class="btn btn-primary" id="btn-open-cp" title="Save Commit (N)">
+        <span>+ Save Commit</span>
+        <kbd>N</kbd>
+      </button>
+    </div>
+  </header>
+
+  <div id="readonly-banner" class="banner banner-info" style="display:none;"></div>
+  <div id="fork-handoff-banner" class="banner banner-clean" style="display:none;"></div>
+  <div id="pending-banner" class="banner banner-amber" style="display:none;"></div>
+  <div id="compare-banner" class="banner banner-compare" style="display:none;"></div>
+
+  <main class="studio">
+    <section class="canvas-wrap">
+      <div id="dag-viewport">
+        <div id="dag-canvas">
+          <svg id="dag-svg"></svg>
+          <div id="dag-nodes"></div>
+        </div>
+      </div>
+
+      <div class="canvas-dock">
+        <div class="dock-group">
+          <button class="hud-btn" id="zoom-out" title="Zoom out (-)">−</button>
+          <button class="hud-btn" id="zoom-reset" title="Reset zoom">100%</button>
+          <button class="hud-btn" id="zoom-in" title="Zoom in (+)">+</button>
+          <button class="hud-btn" id="zoom-fit" title="Fit board (0)">Fit <kbd>0</kbd></button>
+        </div>
+
+        <div class="dock-divider"></div>
+
+        <div class="shortcut-strip" id="hud-shortcuts-btn" title="Click or press ? for all shortcuts">
+          <span class="strip-item"><kbd>←</kbd><kbd>→</kbd> Commit</span>
+          <span class="strip-item"><kbd>F</kbd> Try Another</span>
+          <span class="strip-item"><kbd>D</kbd> VS Code</span>
+          <span class="strip-item"><kbd>M</kbd> Keep Commit</span>
+          <span class="strip-item"><kbd>R</kbd> Undo</span>
+          <span class="strip-item"><kbd>⇧</kbd>+Click Compare</span>
+          <span class="strip-more"><kbd>?</kbd> All Keys</span>
+        </div>
+      </div>
+    </section>
+
+    <aside class="inspector">
+      <nav class="tabs">
+        <button class="tab active" data-tab="timeline">Steps &amp; Tools <kbd>1</kbd></button>
+        <button class="tab" data-tab="diff">What Changed <kbd>2</kbd></button>
+        <button class="tab" data-tab="sandbox" id="tab-sandbox-btn">Safe Hold <kbd>3</kbd></button>
+        <button class="tab" data-tab="tokens">Copilot <kbd>4</kbd></button>
+      </nav>
+      <div class="inspector-body" id="inspector-body"></div>
+    </aside>
+  </main>
+
+  <!-- Save Commit Modal -->
+  <div class="modal-backdrop" id="modal-cp" style="display:none;">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Save Commit Snapshot</h3>
+        <button class="btn-close" data-close="modal-cp">✕</button>
+      </div>
+      <label class="field-label">Commit Summary</label>
+      <input id="cp-summary" placeholder="e.g. Sign-in page validates inputs cleanly" />
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div>
+          <label class="field-label">Agent (optional)</label>
+          <input id="cp-agent" placeholder="e.g. GitHub Copilot" />
+        </div>
+        <div>
+          <label class="field-label">Model (optional)</label>
+          <input id="cp-model" placeholder="e.g. claude-sonnet-4" />
+        </div>
+      </div>
+      <label class="field-label">Task / Prompt Context (optional)</label>
+      <input id="cp-prompt" placeholder="User prompt or objective for this commit..." />
+      <label class="field-label">Steps taken (one per line — optional tags: edit:, test:, cmd:, did:)</label>
+      <textarea id="cp-steps" rows="3" placeholder="edit: Added form validation on sign-in&#10;test: Tested wrong password message"></textarea>
+      <label class="field-label">Anything to avoid later? (optional)</label>
+      <input id="cp-rule" placeholder="e.g. Don't reload the whole page on form error" />
+      <div class="modal-actions">
+        <button class="btn" data-close="modal-cp">Cancel <kbd>Esc</kbd></button>
+        <button class="btn btn-primary" id="cp-submit">Save Commit</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Record Tool Call Modal -->
+  <div class="modal-backdrop" id="modal-tool" style="display:none;">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Record Complete Tool Execution</h3>
+        <button class="btn-close" data-close="modal-tool">✕</button>
+      </div>
+      <div style="display:grid;grid-template-columns:2fr 1fr 1fr;gap:8px;">
+        <div>
+          <label class="field-label">Tool Name</label>
+          <input id="tool-name" placeholder="e.g. run_in_terminal / edit_file" />
+        </div>
+        <div>
+          <label class="field-label">Status</label>
+          <select id="tool-status">
+            <option value="ok" selected>ok</option>
+            <option value="error">error</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label">Duration (ms)</label>
+          <input id="tool-duration" type="number" placeholder="120" />
+        </div>
+      </div>
+      <label class="field-label">Complete Tool Arguments (JSON or raw text)</label>
+      <textarea id="tool-args" rows="3" placeholder='{"command":"cargo test","cwd":"."}'></textarea>
+      <label class="field-label">Complete Tool Output / Result</label>
+      <textarea id="tool-output" rows="3" placeholder="test result: ok. 4 passed; 0 failed"></textarea>
+      <div class="modal-actions">
+        <button class="btn" data-close="modal-tool">Cancel <kbd>Esc</kbd></button>
+        <button class="btn btn-primary" id="tool-submit">Log Tool Call</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Note Step Modal -->
+  <div class="modal-backdrop" id="modal-step" style="display:none;">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Note an In-Progress Step</h3>
+        <button class="btn-close" data-close="modal-step">✕</button>
+      </div>
+      <label class="field-label">Type</label>
+      <select id="step-action">
+        <option value="look">look</option>
+        <option value="edit" selected>edit</option>
+        <option value="cmd">cmd</option>
+        <option value="test">test</option>
+      </select>
+      <label class="field-label">What happened?</label>
+      <input id="step-detail" placeholder="e.g. Added button style to header" />
+      <div class="modal-actions">
+        <button class="btn" data-close="modal-step">Cancel <kbd>Esc</kbd></button>
+        <button class="btn btn-primary" id="step-submit">Add Step</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Find Commits Palette -->
+  <div class="modal-backdrop" id="modal-palette" style="display:none;">
+    <div class="modal palette-modal">
+      <div class="palette-search-row">
+        <span class="label-muted">⌘K</span>
+        <input id="palette-input" placeholder="Search commits, agents, tools, steps, or avoid-notes..." />
+      </div>
+      <div id="palette-results" class="palette-results"></div>
+    </div>
+  </div>
+
+  <!-- Shortcuts Guide Modal (?) -->
+  <div class="modal-backdrop" id="modal-shortcuts" style="display:none;">
+    <div class="modal shortcuts-modal">
+      <div class="modal-header">
+        <div>
+          <h3>Keyboard Shortcuts</h3>
+          <div class="modal-sub">Single-key shortcuts work whenever you aren't typing in a box.</div>
+        </div>
+        <button class="btn-close" data-close="modal-shortcuts">✕</button>
+      </div>
+
+      <div class="shortcuts-grid">
+        <div class="shortcut-section">
+          <div class="sec-label">1. Commits, Tools &amp; Tries</div>
+          <div class="sc-row"><span>Save a Commit</span><span><kbd>N</kbd></span></div>
+          <div class="sc-row"><span>Record Tool Call</span><span><kbd>L</kbd></span></div>
+          <div class="sc-row"><span>Note a Step</span><span><kbd>E</kbd></span></div>
+          <div class="sc-row"><span>Try Another Way (Clear Mess)</span><span><kbd>F</kbd></span></div>
+          <div class="sc-row"><span>Undo Files to Commit</span><span><kbd>R</kbd></span></div>
+        </div>
+
+        <div class="shortcut-section">
+          <div class="sec-label">2. Changes, Keep &amp; Safe Hold</div>
+          <div class="sc-row"><span>Show Changes in VS Code</span><span><kbd>D</kbd></span></div>
+          <div class="sc-row"><span>Compare Two Commits</span><span><kbd>Shift</kbd> + <kbd>Click</kbd></span></div>
+          <div class="sc-row"><span>Keep This Commit</span><span><kbd>M</kbd></span></div>
+          <div class="sc-row"><span>Open Safe Hold</span><span><kbd>S</kbd></span></div>
+        </div>
+
+        <div class="shortcut-section">
+          <div class="sec-label">3. Moving Around the Board</div>
+          <div class="sc-row"><span>Previous Commit</span><span><kbd>←</kbd></span></div>
+          <div class="sc-row"><span>Next Commit</span><span><kbd>→</kbd></span></div>
+          <div class="sc-row"><span>Zoom In / Zoom Out</span><span><kbd>+</kbd> / <kbd>−</kbd></span></div>
+          <div class="sc-row"><span>Fit Full Board</span><span><kbd>0</kbd></span></div>
+        </div>
+
+        <div class="shortcut-section">
+          <div class="sec-label">4. Views, Theme &amp; Find</div>
+          <div class="sc-row"><span>Switch Side Tabs</span><span><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></span></div>
+          <div class="sc-row"><span>Find Commits &amp; Tools</span><span><kbd>Ctrl/⌘</kbd> + <kbd>K</kbd></span></div>
+          <div class="sc-row"><span>Light / Dark Theme</span><span><kbd>T</kbd></span></div>
+          <div class="sc-row"><span>Close Box / Exit Compare</span><span><kbd>Esc</kbd></span></div>
+        </div>
+      </div>
+
+      <div class="modal-actions">
+        <button class="btn btn-primary" data-close="modal-shortcuts">Got it</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+  <script src="./app.js"></script>
+</body>
+</html>
