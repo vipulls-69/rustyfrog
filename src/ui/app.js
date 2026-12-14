@@ -9,7 +9,7 @@ let state = {
   viewedBranch: null,
   selectedId: null,
   compareId: null,
-  activeTab: "timeline",
+  activeTab: "diff",
   changesCache: null,
   tryPreview: null,
   keepPreview: null,
@@ -59,6 +59,22 @@ function esc(s) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+const TOOL_NAME_RE = /^(edit|write|multiedit|notebookedit|create_file|replace_string_in_file|multi_replace_string_in_file|insert_edit_into_file|edit_file|edit_notebook_file|apply_patch)\s+(\S.*)$/i;
+
+// Turn machine-made checkpoint names ("Write /abs/path/x.py", "auto: edited x") into readable ones
+function niceTitle(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return "Checkpoint";
+  const auto = /^auto:\s*edited\s+(.+)$/i.exec(s);
+  if (auto) return `Updated ${auto[1]}`;
+  const tool = TOOL_NAME_RE.exec(s);
+  if (tool) {
+    const verb = /^(write|create_file)$/i.test(tool[1]) ? "Wrote" : "Edited";
+    return `${verb} ${tool[2].split(/[\\/]/).filter(Boolean).pop()}`;
+  }
+  return s;
 }
 
 function attemptColor(attempts, name) {
@@ -197,7 +213,7 @@ function updateTopbar(data) {
   document.getElementById("sandbox-text").textContent = `${hCount} held`;
   sPill.classList.toggle("active-fx", hCount > 0);
   document.getElementById("tab-sandbox-btn").innerHTML =
-    hCount > 0 ? `Held <span class="tab-count">${hCount}</span>` : "Held";
+    hCount > 0 ? `Held &amp; budget <span class="tab-count">${hCount}</span>` : "Held &amp; budget";
 
   const cb = data.context_budget;
   const pill = document.getElementById("token-pill");
@@ -441,8 +457,7 @@ function renderBoard(data) {
       if (e.shiftKey && state.selectedId && state.selectedId !== c.id) {
         state.compareId = state.selectedId;
         state.selectedId = c.id;
-        state.activeTab = "diff";
-        syncTabButtons();
+        openSettings("diff");
       } else {
         state.selectedId = c.id;
       }
@@ -470,7 +485,7 @@ function renderBoard(data) {
         </span>
         <span class="node-sha">${outcomeFlag(c.outcome)} #${esc(c.id)}</span>
       </div>
-      <div class="node-title">${esc(c.summary)}</div>
+      <div class="node-title" data-tip="${esc(c.summary)}">${esc(niceTitle(c.summary))}</div>
       <div class="node-footer">
         <span>
           <span class="stat-add">+${c.additions}</span>
@@ -639,28 +654,48 @@ function renderActionCard(e) {
 }
 
 function renderInspector() {
-  const body = document.getElementById("inspector-body");
   const data = state.board;
   if (!data) return;
-  const hint = document.getElementById("tab-hint");
-  if (hint) hint.textContent = TAB_HINTS[state.activeTab] || "";
+  renderRun(document.getElementById("inspector-body"), data);
+  if (isSettingsOpen()) renderSettings(data);
+}
 
+const SETTINGS_TITLES = { diff: "Files", tries: "Tries", sandbox: "Held actions & budget", tokens: "Context" };
+
+function isSettingsOpen() {
+  return document.getElementById("modal-settings").style.display === "flex";
+}
+
+function openSettings(tab) {
+  if (tab && tab !== "timeline") state.activeTab = tab;
+  document.getElementById("modal-settings").style.display = "flex";
+  syncTabButtons();
+  if (state.board) renderSettings(state.board);
+}
+
+function closeSettings() {
+  document.getElementById("modal-settings").style.display = "none";
+}
+
+function renderSettings(data) {
+  const body = document.getElementById("settings-body");
+  document.getElementById("settings-title").textContent = SETTINGS_TITLES[state.activeTab] || "";
+  document.getElementById("tab-hint").textContent = TAB_HINTS[state.activeTab] || "";
   if (state.activeTab === "sandbox") return renderSafeHoldTab(body, data);
   if (state.activeTab === "tokens") return renderCopilotTab(body, data);
   if (state.activeTab === "tries") return renderTriesTab(body, data);
+  renderFilesTab(body, data);
+}
 
+function renderFilesTab(body, data) {
   const commit = data.commits.find(c => c.id === state.selectedId);
   if (!commit) {
-    body.innerHTML = `${goalBlock(data)}<div class="empty-state">No checkpoint selected yet.</div>`;
+    body.innerHTML = `<div class="empty-state">No checkpoint selected yet.</div>`;
     return;
   }
-
-  const canChange = data.viewed_branch === data.active_branch;
-  const roTip = "View-only: switch to this branch to use this";
   const ch = state.changesCache || { files: [], patch: "", total_additions: 0, total_deletions: 0 };
   const hasChanges = ch.files.length > 0;
-
-  if (state.activeTab === "diff") {
+  {
     const colored = (ch.patch || "No changes.")
       .split("\n")
       .map(line => {
@@ -701,6 +736,17 @@ function renderInspector() {
     `;
     return;
   }
+}
+
+function renderRun(body, data) {
+  const commit = data.commits.find(c => c.id === state.selectedId);
+  if (!commit) {
+    body.innerHTML = `${goalBlock(data)}<div class="empty-state">No checkpoint selected yet.</div>`;
+    return;
+  }
+  const canChange = data.viewed_branch === data.active_branch;
+  const roTip = "View-only: switch to this branch to use this";
+  const fileCount = state.changesCache?.files?.length ?? 0;
 
   const tp = state.tryPreview || { cleared_commit_ids: [], cleared_steps_count: 0, cleared_tools_count: 0, dropped_actions_count: 0, suggested_lesson: "" };
   const kp = state.keepPreview || { ready_actions: [], skipped_other_actions_count: 0 };
@@ -741,7 +787,7 @@ function renderInspector() {
     ${goalBlock(data)}
     <div>
       <div class="title-row">
-        <h2 class="commit-title">${esc(commit.summary)}</h2>
+        <h2 class="commit-title" data-tip="${esc(commit.summary)}">${esc(niceTitle(commit.summary))}</h2>
         <span class="nowrap">${outcomeFlag(commit.outcome, true)} ${statusTag}</span>
       </div>
       <div class="row-meta">
@@ -751,6 +797,7 @@ function renderInspector() {
         <span>${esc(commit.created_at)}</span>
       </div>
       ${metaChips ? `<div class="chip-row">${metaChips}</div>` : ""}
+      <button class="link-btn" style="margin-top:6px;" data-tip="See every file this checkpoint changed (2)" onclick="openSettings('diff')">${fileCount} file${fileCount === 1 ? "" : "s"} changed →</button>
       ${commit.prompt && commit.prompt !== data.goal ? `<div class="prompt-line" data-tip="${esc(commit.prompt)}">“${esc(commit.prompt)}”</div>` : ""}
     </div>
 
@@ -763,7 +810,7 @@ function renderInspector() {
 
     <div id="keep-drawer" class="drawer-form">
       <div class="drawer-title">Accept this run</div>
-      <input id="keep-note" value="${esc(commit.summary)}" placeholder="Commit message" data-tip="Git commit message" />
+      <input id="keep-note" value="${esc(niceTitle(commit.summary))}" placeholder="Commit message" data-tip="Git commit message" />
       ${sw("keep-version-chk", "Create a git commit", "Off: only copy the files into your folder, no git commit", true, `onchange="updateKeepBtnLabel()"`)}
       ${kp.ready_actions.length > 0
         ? sw("keep-run-chk", `Run ${kp.ready_actions.length} held action(s)`, kp.ready_actions.map(e => `${e.method} ${e.target}`).join("\n"), true)
@@ -1248,13 +1295,12 @@ async function copyCopilotNote() {
 }
 
 function setActiveTab(tabName) {
-  state.activeTab = tabName;
-  syncTabButtons();
-  renderInspector();
+  if (tabName === "timeline") return closeSettings();
+  openSettings(tabName);
 }
 
 function syncTabButtons() {
-  document.querySelectorAll(".tab").forEach(btn => {
+  document.querySelectorAll(".snav-item").forEach(btn => {
     btn.classList.toggle("active", btn.dataset.tab === state.activeTab);
   });
 }
@@ -1295,7 +1341,7 @@ function renderPaletteResults(q) {
         <strong>#${esc(c.id)}</strong> ${outcomeFlag(c.outcome)}
         <span style="color:var(--cyan)">(${esc(c.attempt)})</span>
         ${c.tool_calls.length > 0 ? `<span class="tool-flag">⚙${c.tool_calls.length}</span>` : ""}
-        ${c.cleared ? '<span class="pruned-flag">cleared</span>' : ""} — ${esc(c.summary)}
+        ${c.cleared ? '<span class="pruned-flag">cleared</span>' : ""} — ${esc(niceTitle(c.summary))}
       </div>
       <span style="font-family:var(--font-mono);font-size:14px;color:var(--muted);">+${c.additions}/-${c.deletions}</span>
     </div>
@@ -1310,9 +1356,10 @@ function jumpToCommit(id) {
 }
 
 document.getElementById("branch-select").onchange = (e) => switchViewedBranch(e.target.value);
-document.getElementById("token-pill").onclick = () => setActiveTab("tokens");
-document.getElementById("sandbox-pill").onclick = () => setActiveTab("sandbox");
-document.getElementById("budget-pill").onclick = () => { state.openSecs.budget = true; setActiveTab("sandbox"); };
+document.getElementById("token-pill").onclick = () => openSettings("tokens");
+document.getElementById("sandbox-pill").onclick = () => openSettings("sandbox");
+document.getElementById("budget-pill").onclick = () => { state.openSecs.budget = true; openSettings("sandbox"); };
+document.getElementById("btn-settings").onclick = () => openSettings(state.activeTab);
 document.getElementById("btn-theme").onclick = toggleTheme;
 document.getElementById("btn-shortcuts").onclick = toggleShortcutsModal;
 document.getElementById("hud-shortcuts-btn").onclick = toggleShortcutsModal;
@@ -1348,8 +1395,8 @@ document.querySelectorAll(".modal-backdrop").forEach(backdrop => {
   });
 });
 
-document.querySelectorAll(".tab").forEach(btn => {
-  btn.onclick = () => setActiveTab(btn.dataset.tab);
+document.querySelectorAll(".snav-item").forEach(btn => {
+  btn.onclick = () => openSettings(btn.dataset.tab);
 });
 
 document.getElementById("cp-submit").onclick = async () => {

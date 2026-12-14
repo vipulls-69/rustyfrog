@@ -12,6 +12,7 @@ pub const PROTECTED_FILES: &[&str] = &[
     ".gitignore",
     ".github/copilot-instructions.md",
     ".vscode/mcp.json",
+    ".vscode/settings.json",
     ".mcp.json",
     ".claude/settings.local.json",
 ];

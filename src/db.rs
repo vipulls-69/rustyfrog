@@ -4,7 +4,7 @@ use crate::sandbox::{self, HeldActionRecord, MockReplyRule};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
@@ -484,6 +484,39 @@ fn set_branch_state(db: &Connection, branch: &str, attempt: &str, commit_id: &st
     Ok(())
 }
 
+/// Set `path` (nested keys) inside a JSON file to `value`, keeping everything else.
+/// Skips the write if already correct. Leaves the file alone if it isn't plain JSON (e.g. has comments).
+fn merge_json_entry(file: &Path, path: &[&str], value: Value) -> Result<()> {
+    let mut root: Value = match fs::read_to_string(file) {
+        Ok(s) if s.trim().is_empty() => json!({}),
+        Ok(s) => match serde_json::from_str(&s) {
+            Ok(v) => v,
+            Err(_) => return Ok(()),
+        },
+        Err(_) => json!({}),
+    };
+    if !root.is_object() {
+        return Ok(());
+    }
+    let mut cur = &mut root;
+    for (i, key) in path.iter().enumerate() {
+        let obj = match cur.as_object_mut() {
+            Some(o) => o,
+            None => return Ok(()),
+        };
+        if i + 1 == path.len() {
+            if obj.get(*key) == Some(&value) {
+                return Ok(());
+            }
+            obj.insert((*key).to_string(), value);
+            break;
+        }
+        cur = obj.entry((*key).to_string()).or_insert_with(|| json!({}));
+    }
+    fs::write(file, serde_json::to_string_pretty(&root)?)?;
+    Ok(())
+}
+
 pub fn start_frog(repo_root: &Path, frog_path: &Path, with_hooks: bool) -> Result<bool> {
     git::ensure_local_repo_ready(repo_root)?;
     fs::create_dir_all(frog_path)?;
@@ -511,25 +544,19 @@ pub fn start_frog(repo_root: &Path, frog_path: &Path, with_hooks: bool) -> Resul
 
     let vscode_dir = repo_root.join(".vscode");
     fs::create_dir_all(&vscode_dir)?;
-    let vscode_mcp = vscode_dir.join("mcp.json");
-    if !vscode_mcp.exists() {
-        let cfg = json!({
-            "servers": {
-                "frog": { "type": "stdio", "command": bin_cmd, "args": ["mcp"] }
-            }
-        });
-        fs::write(&vscode_mcp, serde_json::to_string_pretty(&cfg)?)?;
-    }
+    merge_json_entry(
+        &vscode_dir.join("mcp.json"),
+        &["servers", "frog"],
+        json!({ "type": "stdio", "command": bin_cmd, "args": ["mcp"] }),
+    )?;
+    // Let VS Code start the Frog MCP server on its own, without a manual click
+    merge_json_entry(&vscode_dir.join("settings.json"), &["chat.mcp.autostart"], json!("newAndOutdated"))?;
 
-    let portable_mcp = repo_root.join(".mcp.json");
-    if !portable_mcp.exists() {
-        let cfg = json!({
-            "mcpServers": {
-                "frog": { "type": "stdio", "command": bin_cmd, "args": ["mcp"], "tools": ["*"] }
-            }
-        });
-        fs::write(&portable_mcp, serde_json::to_string_pretty(&cfg)?)?;
-    }
+    merge_json_entry(
+        &repo_root.join(".mcp.json"),
+        &["mcpServers", "frog"],
+        json!({ "type": "stdio", "command": bin_cmd, "args": ["mcp"], "tools": ["*"] }),
+    )?;
 
     let hooks_changed = if with_hooks {
         agent::install_hooks(repo_root, &bin_cmd)?
@@ -707,6 +734,40 @@ pub fn hold_external_action(
     Ok(res)
 }
 
+/// True for empty or machine-made names such as "auto: edited x" or "Write /abs/path"
+fn is_generic_summary(s: &str) -> bool {
+    let s = s.trim();
+    if s.is_empty() || s.to_lowercase().starts_with("auto:") {
+        return true;
+    }
+    const TOOLS: &[&str] = &[
+        "edit", "write", "multiedit", "notebookedit", "create_file", "replace_string_in_file",
+        "multi_replace_string_in_file", "insert_edit_into_file", "edit_file", "edit_notebook_file", "apply_patch",
+    ];
+    s.split_whitespace().next().map(|w| TOOLS.contains(&w.to_lowercase().as_str())).unwrap_or(false)
+}
+
+/// Readable checkpoint name from what actually changed, e.g. "Added determinant.py" or "Updated a.rs, b.rs +2 more"
+fn describe_changes(changes: &DiffReport) -> String {
+    if changes.files.is_empty() {
+        return "Checkpoint (no file changes)".to_string();
+    }
+    let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    let mut parts: Vec<String> = Vec::new();
+    for status in ["Added", "Updated", "Removed"] {
+        let names: Vec<String> = changes.files.iter().filter(|f| f.status == status).map(|f| base(&f.path)).collect();
+        if names.is_empty() {
+            continue;
+        }
+        let more = if names.len() > 2 { format!(" +{} more", names.len() - 2) } else { String::new() };
+        parts.push(format!("{} {}{}", status, names.iter().take(2).cloned().collect::<Vec<_>>().join(", "), more));
+    }
+    if parts.is_empty() {
+        parts.push(format!("Changed {} file(s)", changes.files.len()));
+    }
+    shorten_line(&parts.join(" · "), 80)
+}
+
 pub fn save_commit(
     repo_root: &Path,
     frog_path: &Path,
@@ -769,6 +830,8 @@ pub fn save_commit(
         git::capture_files(repo_root, frog_path, &branch, summary, parent_snap)?;
 
     let changes = git::changes_between_trees(repo_root, parent_tree, &tree_id, Some(&snap_id))?;
+    let summary = if is_generic_summary(summary) { describe_changes(&changes) } else { summary.trim().to_string() };
+    let summary = summary.as_str();
     let commit_id = Uuid::new_v4().simple().to_string()[..8].to_string();
     git::pin_commit_ref(repo_root, &branch, &commit_id, &snap_id)?;
 

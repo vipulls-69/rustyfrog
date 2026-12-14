@@ -97,17 +97,42 @@
     </section>
 
     <aside class="inspector">
-      <nav class="tabs">
-        <button class="tab active" data-tab="timeline" data-tip="The run: goal, what the agent did at this checkpoint, Accept / Reject (1)">Run</button>
-        <button class="tab" data-tab="diff" data-tip="Files the selected checkpoint changed (2)">Files</button>
-        <button class="tab" data-tab="tries" data-tip="Compare tries side by side, plus agent sessions (3)">Tries</button>
-        <button class="tab" data-tab="sandbox" id="tab-sandbox-btn" data-tip="Held actions, approvals and the agent budget (4)">Held</button>
-        <button class="tab" data-tab="tokens" data-tip="What the agent reads from Frog, plus avoid notes (5)">Context</button>
-      </nav>
-      <div class="tab-hint" id="tab-hint"></div>
+      <div class="inspector-head">
+        <div>
+          <div class="inspector-title">Run</div>
+          <div class="tab-hint">The selected checkpoint: goal, what the agent did, Accept / Reject.</div>
+        </div>
+        <button class="btn btn-sm" id="btn-settings" data-tip="Files, tries, held actions, budget and context (2-5)">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+          Configure
+        </button>
+      </div>
       <div class="inspector-body" id="inspector-body"></div>
     </aside>
   </main>
+
+  <!-- Configure Modal: files, tries, held actions + budget, context -->
+  <div class="modal-backdrop" id="modal-settings" style="display:none;">
+    <div class="modal settings-modal">
+      <nav class="settings-nav">
+        <div class="settings-nav-title">Configure</div>
+        <button class="snav-item" data-tab="diff" data-tip="Files the selected checkpoint changed (2)">Files</button>
+        <button class="snav-item" data-tab="tries" data-tip="Compare tries side by side, plus agent sessions (3)">Tries</button>
+        <button class="snav-item" data-tab="sandbox" id="tab-sandbox-btn" data-tip="Held actions, approvals and the agent budget (4)">Held &amp; budget</button>
+        <button class="snav-item" data-tab="tokens" data-tip="What the agent reads from Frog, plus avoid notes (5)">Context</button>
+      </nav>
+      <section class="settings-main">
+        <div class="settings-head">
+          <div>
+            <h3 id="settings-title">Files</h3>
+            <div class="modal-sub" id="tab-hint"></div>
+          </div>
+          <button class="btn-close" data-close="modal-settings">✕</button>
+        </div>
+        <div class="settings-body" id="settings-body"></div>
+      </section>
+    </div>
+  </div>
 
   <!-- Save Commit Modal -->
   <div class="modal-backdrop" id="modal-cp" style="display:none;">

@@ -4,6 +4,7 @@ mod git;
 mod mcp;
 mod sandbox;
 mod server;
+mod watch;
 
 use crate::db::{AgentMeta, ToolCallInput};
 use anyhow::Result;
@@ -186,7 +187,13 @@ enum Commands {
         ui_dir: Option<PathBuf>,
     },
     /// Start the MCP server for this folder
-    Mcp,
+    Mcp {
+        /// Don't auto-save checkpoints when files change
+        #[arg(long)]
+        no_watch: bool,
+    },
+    /// Watch the folder and auto-save checkpoints whenever files change (any agent or editor)
+    Watch,
     /// List saved checkpoints on the current branch (or --all branches)
     #[command(visible_alias = "log")]
     History {
@@ -629,12 +636,27 @@ fn run(cli: Cli) -> Result<i32> {
                 None => "No goal set. Example: frog goal \"Add login rate limiting\"".to_string(),
             });
         }
-        Commands::Ui { port, ui_dir } => {
+        Commands::Watch => {
             started(&repo_root)?;
+            eprintln!("Frog is watching {} and will auto-save checkpoints. Ctrl+C to stop.", repo_root.display());
+            watch::run(&repo_root, &frog_path);
+        }
+        Commands::Ui { port, ui_dir } => {
+            // Self-initialize: write MCP config + hooks so no manual `frog start` is needed
+            db::start_frog(&repo_root, &frog_path, true)?;
+            started(&repo_root)?;
+            eprintln!("Frog MCP server configured in .vscode/mcp.json (VS Code starts it automatically).");
+            watch::spawn(&repo_root, &frog_path);
             server::run_web_ui(&repo_root, &frog_path, port, ui_dir.as_deref())?;
         }
-        Commands::Mcp => {
+        Commands::Mcp { no_watch } => {
+            if !frog_path.join("frog.db").exists() {
+                db::start_frog(&repo_root, &frog_path, true)?;
+            }
             started(&repo_root)?;
+            if !no_watch {
+                watch::spawn(&repo_root, &frog_path);
+            }
             mcp::run_mcp_server(&repo_root, &frog_path)?;
         }
         Commands::History { all } => {

@@ -30,6 +30,51 @@ cargo test
 
 ## Usage
 
+The normal workflow uses the web board (UI). The CLI is only needed occasionally.
+
+### Quick start with the UI
+
+1. In your git repository, set Frog up once:
+
+   ```bash
+   frog start
+   ```
+
+   This creates Frog's data, installs agent hooks, and writes the MCP config (`.vscode/mcp.json` and `.mcp.json`).
+
+2. Open the board:
+
+   ```bash
+   frog ui            # http://localhost:3333
+   frog ui --port 4000
+   ```
+
+3. Let your AI agent work as usual. Checkpoints, steps and tool calls appear on the board automatically.
+4. In the board:
+   - Click a checkpoint to see the run, its files (diff) and tries.
+   - Use **Accept run** to commit the result to your branch, or **Reject run** to discard it.
+   - Approve or reject agent requests from the banner at the top or the **Held** tab.
+   - Compare attempts in the **Tries** tab and start another try from a good checkpoint.
+   - Check or change the goal and budget from the **Run** and **Held** tabs.
+
+### Starting the MCP server
+
+The MCP server runs over stdio and is normally started by your editor or agent, not by hand.
+
+- **VS Code (Copilot):** `frog start` writes `.vscode/mcp.json`:
+
+  ```json
+  { "servers": { "frog": { "type": "stdio", "command": "frog", "args": ["mcp"] } } }
+  ```
+
+  Open the file and click **Start** above the `frog` server, or run **MCP: List Servers** from the Command Palette and start `frog`.
+- **Other agents (Claude Code, etc.):** `.mcp.json` is written with the same command; the agent starts it itself.
+- **Manually:** run `frog mcp` inside the repository (it waits for JSON-RPC on stdin).
+
+Frog must have been set up with `frog start` in that repository first.
+
+### CLI (occasional use)
+
 Run inside a git repository:
 
 ```bash
